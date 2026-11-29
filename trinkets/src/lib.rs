@@ -11,13 +11,11 @@
 //!   hand and charm have a small anchor left of the panel; an empty slot shows its slot-type icon. The pinned API
 //!   cannot add slots to the player inventory menu (`set_screen_slot` only moves slots of an open mod menu), so
 //!   `screen_render_post` draws them and `screen_mouse_button_pressed_pre` takes the clicks, which go to the
-//!   server as `trinkets:slot`, with the worn and carried stacks the player saw. The server checks them and does the
-//!   transfer all or nothing; a refusal changes nothing. The pinned API has no way to set the carried stack on the
-//!   server, so a click with a stack on the cursor first parks it in a free inventory slot (`MenuRef::click`), and a
-//!   refused wear is answered with `trinkets:undo`, which takes the parked stack back onto the cursor; with no free
-//!   slot the click is refused before anything moves. `popup` holds the layout, apart from the click path: backed
-//!   slots (sunrise#4980) replace the click path only. The release of a press the mod took is the mod's; any other
-//!   release is the screen's.
+//!   server as `trinkets:slot`, with the worn and carried stacks the player saw. The server checks them and trades
+//!   the cursor (`MenuRef::cursor`) and the slot in one transaction with the `trinkets:worn` write: wear, take off
+//!   or swap, all or nothing, with no inventory slot involved. `popup` holds the layout, apart from the click path:
+//!   backed slots (sunrise#4980) replace the click path only. The release of a press the mod took is the mod's;
+//!   any other release is the screen's.
 //! - A right click with a trinket wears it in the first empty slot that takes it (TrinketItem.use).
 //! - The tooltip names the slots an item fits.
 //! - A worn Totem of Undying saves the player: `living_death_protection` hands the engine the worn totem as the
@@ -33,25 +31,20 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use mod_api::{
     AttachmentCodec, AttachmentDescriptor, AttachmentKey, ClientHost, ClientTickPostEvent,
-    Compound, Flow, Hand, HitHost, Holder, Hooks, Host, HostSide, IPayloadContext, IPayloadHandler,
-    Identifier, InteractionResult, ItemResource, ItemStack, ItemTooltipEvent, LivingDeathEvent,
-    LivingDeathProtectionEvent, MenuClick, MenuRef, MouseButton, PayloadBytes, PayloadHandleError,
-    PayloadId, PlayerLoggedInEvent, PlayerRef, PlayerRespawnedEvent, Registrar,
-    RegistrationContext, RightClickItemEvent, ScreenMouseButtonPressedPreEvent,
-    ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent, ScreenView, ServerHost,
-    ServerTickEvent, ServerTickPhase, Tag, Text, TooltipElement,
+    Compound, Flow, Hand, HitHost, Holder, Hooks, Host, HostSide, HostTransaction, IPayloadContext,
+    IPayloadHandler, Identifier, InteractionResult, ItemResource, ItemStack, ItemTooltipEvent,
+    LivingDeathEvent, LivingDeathProtectionEvent, MenuRef, PayloadBytes, PayloadHandleError,
+    PayloadId, PlayerLoggedInEvent, PlayerRespawnedEvent, Registrar, RegistrationContext,
+    RightClickItemEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenRenderPostEvent, ScreenView, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text,
+    TooltipElement,
 };
 
 /// The id of the worn-stacks attachment other packages look up.
 pub const WORN_ID: &str = "trinkets:worn";
-/// A click on a trinket slot of the inventory screen: kind, trinket slot, inventory slot, then the worn and the
-/// carried stack the player saw (id and count each).
+/// A click on a trinket slot of the inventory screen: the trinket slot, then the worn and the carried stack the
+/// player saw (id and count each).
 const SLOT: &str = "trinkets:slot";
-/// The server's answer to a refused wear: the inventory slot the carried stack was parked in, so the client takes
-/// it back onto the cursor.
-const UNDO: &str = "trinkets:undo";
-const TAKE: u8 = 0;
-const WEAR: u8 = 1;
 
 static WORN: RwLock<Option<AttachmentKey<Compound>>> = RwLock::new(None);
 
@@ -225,151 +218,6 @@ fn with_count(stack: &ItemStack, count: u32) -> Option<ItemStack> {
     Some(s)
 }
 
-/// The main inventory (slots 0..36), and whether every slot was read as it is. A slot whose stack can't be handed
-/// to a mod reads as empty: it is not, so nothing is written to a slot that only looks empty unless the read was
-/// whole (`give_stack` places the rest instead).
-fn inventory(host: &dyn Host, player: PlayerRef) -> (Vec<Option<ItemStack>>, bool) {
-    player
-        .with_inventory(host, |inventory| {
-            let mut inv = vec![None; 36];
-            let mut whole = true;
-            for (slot, view) in inventory.iter() {
-                if (slot as usize) < 36 {
-                    match view.project() {
-                        Some(stack) => inv[slot as usize] = Some(stack),
-                        None => whole = false,
-                    }
-                }
-            }
-            (inv, whole)
-        })
-        .unwrap_or_else(|| (vec![None; 36], false))
-}
-
-/// Drops `stack` where the player stands.
-fn drop_at(host: &mut dyn ServerHost, player: PlayerRef, stack: ItemStack) {
-    let Some(dim) = player.dimension(&*host).map(|d| d.to_string()) else {
-        return;
-    };
-    let Some(level) = host.level(&dim) else {
-        return;
-    };
-    let Some(pos) = player.entity().position(&*host) else {
-        return;
-    };
-    let _ = level.pop_resource(
-        host,
-        [
-            pos[0].floor() as i32,
-            pos[1].floor() as i32,
-            pos[2].floor() as i32,
-        ],
-        stack,
-    );
-}
-
-/// Puts `stack` in the player's inventory as the game's `Inventory.add` does; what doesn't fit is thrown to the
-/// player. Whether it was given.
-fn give(host: &mut dyn ServerHost, player: PlayerRef, stack: ItemStack) -> bool {
-    match player.give_stack(host, stack) {
-        Ok(rest) => {
-            if let Some(rest) = rest.filter(|r| r.count() > 0) {
-                drop_at(host, player, rest);
-            }
-            true
-        }
-        Err(e) => {
-            eprintln!("[trinkets] give_stack: {e:?}");
-            false
-        }
-    }
-}
-
-/// What a click does to the worn stacks and the inventory, before any of it is written.
-#[derive(Debug, PartialEq)]
-enum Plan {
-    /// Nothing moves; the player is told why.
-    Refuse(&'static str),
-    /// Inventory slot `inv` is worn in slot `i`: one item goes, and what was there comes back.
-    Wear { i: usize, inv: usize },
-}
-
-/// Which trinket slots can take an item, as (index, taken by an unknown stand-in).
-fn plan_wear(fits: &[usize], occupied: &[bool], count: u32, room: bool, inv: usize) -> Plan {
-    match fits
-        .iter()
-        .copied()
-        .find(|&i| !occupied[i])
-        .or(fits.first().copied())
-    {
-        Some(i) if count == 1 || !occupied[i] || room => Plan::Wear { i, inv },
-        Some(_) => Plan::Refuse("No room in your inventory"),
-        None => Plan::Refuse("That doesn't go in a trinket slot"),
-    }
-}
-
-/// The writes of a click.
-trait Store<I> {
-    fn set_slot(&mut self, slot: u32, stack: Option<I>) -> bool;
-    fn set_worn(&mut self, worn: &[Option<I>]) -> bool;
-    fn give(&mut self, stack: I) -> bool;
-}
-
-/// Does a click's writes all or none: `slot` is (inventory slot, new stack, old stack), then the worn stacks
-/// (`old` to `new`), then `give` goes to the inventory. When a step fails the ones before it are undone and it
-/// is false.
-fn commit<I: Clone>(
-    store: &mut impl Store<I>,
-    slot: Option<(u32, Option<I>, Option<I>)>,
-    old: &[Option<I>],
-    new: &[Option<I>],
-    give: Option<I>,
-) -> bool {
-    if let Some((s, to, _)) = &slot
-        && !store.set_slot(*s, to.clone())
-    {
-        return false;
-    }
-    let mut ok = store.set_worn(new);
-    if ok && let Some(g) = give {
-        ok = store.give(g);
-        if !ok {
-            store.set_worn(old);
-        }
-    }
-    if !ok && let Some((s, _, from)) = slot {
-        store.set_slot(s, from);
-    }
-    ok
-}
-
-/// The server's stacks as `commit` writes them.
-struct Real<'a> {
-    host: &'a mut dyn ServerHost,
-    player: PlayerRef,
-    uuid: u128,
-}
-
-impl Store<ItemStack> for Real<'_> {
-    fn set_slot(&mut self, slot: u32, stack: Option<ItemStack>) -> bool {
-        match self.player.set_inventory_slot(&mut *self.host, slot, stack) {
-            Ok(_) => true,
-            Err(e) => {
-                eprintln!("[trinkets] set_inventory_slot {slot}: {e:?}");
-                false
-            }
-        }
-    }
-
-    fn set_worn(&mut self, worn: &[Option<ItemStack>]) -> bool {
-        set_worn(&mut *self.host, self.uuid, worn)
-    }
-
-    fn give(&mut self, stack: ItemStack) -> bool {
-        give(&mut *self.host, self.player, stack)
-    }
-}
-
 #[derive(Default)]
 struct Shared {
     /// The worn Totem of Undying of each player, by entity id: what `living_death_protection` answers with. The hook's
@@ -384,8 +232,6 @@ struct Shared {
     open: Mutex<Option<usize>>,
     /// Client: trinket slots clicked on the inventory screen, handled on the next client tick.
     clicks: Mutex<Vec<Click>>,
-    /// Client: inventory slots the server gave a refused stack back in (`UNDO`), to take onto the cursor again.
-    undo: Mutex<Vec<usize>>,
     /// Client: which presses on the inventory screen the mod took, so only their releases are the mod's.
     presses: Mutex<Presses>,
 }
@@ -394,13 +240,10 @@ struct Shared {
 type Seen = Option<(String, u32)>;
 
 /// A click on a trinket slot of the inventory screen, as it goes to the server. `worn` is the stack the player saw
-/// in the slot and `carried` the one parked in inventory slot `inv` (wear only). The server drops the click when
-/// either is another stack by then.
+/// in the slot and `carried` the one on the cursor. The server drops the click when either is another stack by then.
 #[derive(Debug, PartialEq)]
 struct SlotClick {
-    kind: u8,
     slot: usize,
-    inv: usize,
     worn: Seen,
     carried: Seen,
 }
@@ -430,25 +273,23 @@ fn take_seen(body: &[u8]) -> Option<(Seen, &[u8])> {
 
 impl SlotClick {
     fn encode(&self) -> Vec<u8> {
-        let mut body = vec![self.kind, self.slot as u8, self.inv as u8];
+        let mut body = vec![self.slot as u8];
         put_seen(&mut body, &self.worn);
         put_seen(&mut body, &self.carried);
         body
     }
 
     fn decode(body: &[u8]) -> Option<SlotClick> {
-        let [kind @ (TAKE | WEAR), slot, inv, rest @ ..] = body else {
+        let [slot, rest @ ..] = body else {
             return None;
         };
-        if (*slot as usize) >= SLOTS.len() || *inv >= 36 {
+        if (*slot as usize) >= SLOTS.len() {
             return None;
         }
         let (worn, rest) = take_seen(rest)?;
         let (carried, rest) = take_seen(rest)?;
         rest.is_empty().then_some(SlotClick {
-            kind: *kind,
             slot: *slot as usize,
-            inv: *inv as usize,
             worn,
             carried,
         })
@@ -545,85 +386,98 @@ fn seen(host: &dyn Host, stack: &Option<ItemStack>) -> Seen {
 }
 
 impl Shared {
-    /// A click on the inventory screen's trinket slot, on the server tick. All of it or nothing: a refusal leaves the
-    /// inventory and the worn stacks as they were, and a refused wear tells the client to take the parked stack back.
+    /// A click on the inventory screen's trinket slot, on the server tick. The cursor and the slot trade places in
+    /// one transaction with the `trinkets:worn` write: all of it or nothing. The click is for the player's own
+    /// inventory window and for the stacks the player saw (`c.worn`, `c.carried`); anything else is refused, and a
+    /// refusal changes neither the cursor, the inventory nor the attachment.
     fn slot(&self, host: &mut dyn ServerHost, uuid: u128, c: SlotClick) {
         let Err(message) = self.apply(host, uuid, &c) else {
             return;
         };
-        let Some(player) = host.player(uuid) else {
-            return;
-        };
-        if c.kind == WEAR {
-            let _ = player.send_payload(
-                host,
-                &PayloadId(UNDO.into()),
-                PayloadBytes(vec![c.inv as u8]),
-            );
-        }
-        if !message.is_empty() {
+        if !message.is_empty()
+            && let Some(player) = host.player(uuid)
+        {
             let _ = player.action_bar(host, Text::literal(message));
         }
     }
 
-    /// Takes the stack off, or wears the stack in inventory slot `c.inv` there. The click is for the player's own
-    /// inventory window and for the stacks the player saw (`c.worn`, `c.carried`); with another window open or
-    /// other stacks there it is refused without a word (`Err("")`).
+    /// With nothing on the cursor the worn stack comes off onto it; with a stack that fits, one of it is worn, and a
+    /// worn stack there goes onto the cursor in its place (a stack of one: vanilla's slot swap). `Err("")` is a
+    /// refusal without a word.
     fn apply(
         &self,
         host: &mut dyn ServerHost,
         uuid: u128,
         c: &SlotClick,
     ) -> Result<(), &'static str> {
-        live(&*host, uuid, 0).ok_or("")?;
-        let player = host.player(uuid).ok_or("")?;
+        let menu = live(&*host, uuid, 0).ok_or("")?;
         let before = worn(host, uuid);
-        let mut worn = before.clone();
-        if seen(&*host, &worn[c.slot]) != c.worn {
+        let cursor = menu.carried(&*host).flatten().filter(|s| s.count() > 0);
+        if seen(&*host, &before[c.slot]) != c.worn || seen(&*host, &cursor) != c.carried {
             return Err("");
         }
-        let (inv, complete) = inventory(&*host, player);
-        // Room for one more stack: a free slot, or (with an incomplete read) the game decides and throws what
-        // doesn't fit.
-        let room = !complete || inv.iter().any(Option::is_none);
-        let mut change: Option<(u32, Option<ItemStack>, Option<ItemStack>)> = None;
-        let give: Option<ItemStack>;
-        if worn[c.slot].as_ref().is_some_and(is_unknown) {
+        if before[c.slot].as_ref().is_some_and(is_unknown) {
             return Err("This item's mod isn't installed: it stays in its slot");
         }
-        if c.kind == TAKE {
-            // TrinketSlot: take a worn stack off, into the inventory.
-            if !room {
-                return Err("No room in your inventory");
-            }
-            give = Some(worn[c.slot].take().ok_or("")?);
-        } else {
-            // Wear the stack from inventory slot `inv` in that slot, swapping with what is there.
-            let stack = inv[c.inv].clone().ok_or("")?;
-            if seen(&*host, &Some(stack.clone())) != c.carried {
-                return Err("");
-            }
-            let id = item_id(&*host, &stack);
-            let fits: Vec<usize> = [c.slot].into_iter().filter(|&i| accepts(i, &id)).collect();
-            let occupied: Vec<bool> = worn.iter().map(Option::is_some).collect();
-            match plan_wear(&fits, &occupied, stack.count(), room, c.inv) {
-                Plan::Wear { i, .. } => {
-                    change = Some((
-                        c.inv as u32,
-                        with_count(&stack, stack.count() - 1),
-                        Some(stack.clone()),
-                    ));
-                    give = worn[i].replace(with_count(&stack, 1).unwrap_or(stack));
+        let old = before[c.slot].clone();
+        let new = match &cursor {
+            None => None,
+            Some(stack) => {
+                if !accepts(c.slot, &item_id(&*host, stack)) || (old.is_some() && stack.count() > 1)
+                {
+                    return Err("");
                 }
-                Plan::Refuse(m) => return Err(m),
+                Some(with_count(stack, 1).ok_or("")?)
             }
-        }
-        let mut store = Real {
-            host: &mut *host,
-            player,
-            uuid,
         };
-        if !commit(&mut store, change, &before, &worn, give) {
+        if old.is_none() && new.is_none() {
+            return Err("");
+        }
+        let mut after = before.clone();
+        after[c.slot] = new;
+        let written = std::cell::Cell::new(false);
+        let moved = host.transaction(|host, tx| {
+            let place = menu.cursor();
+            // The cursor gives up what is worn (a stack of one) and takes what was worn.
+            match (&cursor, &old) {
+                (Some(stack), Some(old)) => {
+                    let out = ItemResource::of(old);
+                    place
+                        .exchange(host, tx, &out, 1)
+                        .ok()
+                        .filter(|&n| n == 1 && stack.count() == 1)
+                        .ok_or(())?;
+                }
+                (Some(stack), None) => {
+                    let n = place
+                        .extract(host, tx, &ItemResource::of(stack), 1)
+                        .map_err(|_| ())?;
+                    if n != 1 {
+                        return Err(());
+                    }
+                }
+                (None, Some(old)) => {
+                    let n = place
+                        .insert(host, tx, &ItemResource::of(old), old.count())
+                        .map_err(|_| ())?;
+                    if n != old.count() {
+                        return Err(());
+                    }
+                }
+                (None, None) => return Err(()),
+            }
+            written.set(true);
+            if set_worn(host, uuid, &after) {
+                Ok(())
+            } else {
+                Err(())
+            }
+        });
+        if moved.is_err() {
+            // The cursor is rolled back with the transaction; the attachment is put back by hand.
+            if written.get() {
+                set_worn(host, uuid, &before);
+            }
             return Err("That didn't work: nothing moved");
         }
         self.refresh_totem(host, uuid);
@@ -641,21 +495,6 @@ impl IPayloadHandler for SlotHandler {
     ) -> Result<(), PayloadHandleError> {
         if let (Ok(p), Some(click)) = (context.player(), SlotClick::decode(&payload.0)) {
             lock(&self.0.slots).push((p.uuid(), click));
-        }
-        Ok(())
-    }
-}
-
-struct UndoHandler(Arc<Shared>);
-
-impl IPayloadHandler for UndoHandler {
-    fn handle(
-        &self,
-        payload: PayloadBytes,
-        _context: &mut dyn IPayloadContext,
-    ) -> Result<(), PayloadHandleError> {
-        if let [inv] = payload.0[..] {
-            lock(&self.0.undo).push(inv as usize);
         }
         Ok(())
     }
@@ -699,92 +538,36 @@ fn carried_seen(host: &dyn ClientHost) -> Seen {
     seen(host, &stack)
 }
 
-/// The menu slot of main inventory slot `inv` (menu slots 9..36 are the main inventory, then the hotbar).
-fn menu_slot(inv: usize) -> usize {
-    if inv < 9 { 36 + inv } else { inv }
-}
-
 impl Shared {
-    /// A press on trinket slot `c.slot` of the inventory screen, on the client tick: with nothing on the cursor, the
-    /// worn stack comes off; with a stack that fits, it is parked in a free inventory slot (a click on the
-    /// menu) and the server wears it from there, or refuses and gives it back (`UNDO`). A press whose cursor or
-    /// worn stack changed meanwhile does nothing. The server cannot reach the cursor (no public setter), so a swap
-    /// needs a free inventory slot to park in: with none the click is refused here, before anything moves.
+    /// A press on trinket slot `c.slot` of the inventory screen, on the client tick: the click goes to the server,
+    /// which does the whole transfer between the cursor and the slot. A press whose cursor or worn stack changed
+    /// meanwhile, and one that cannot do anything, is dropped here.
     fn click_slot(&self, host: &mut dyn ClientHost, c: Click) {
-        let i = c.slot;
-        let Some(player) = host.local_player() else {
-            return;
-        };
-        let Some(menu) = player.container_menu(&*host) else {
-            return;
-        };
-        if carried_seen(&*host) != c.carried {
+        let worn = lock(&self.view).get(c.slot).cloned().flatten();
+        self.send(host, c, worn);
+    }
+
+    fn send(&self, host: &mut dyn ClientHost, c: Click, worn: Option<ItemStack>) {
+        if carried_seen(&*host) != c.carried || seen(&*host, &worn) != c.worn {
             return;
         }
-        let worn = lock(&self.view).get(i).cloned().flatten();
-        if seen(&*host, &worn) != c.worn || worn.as_ref().is_some_and(is_unknown) {
+        if worn.as_ref().is_some_and(is_unknown) {
             return;
         }
-        let click = match &c.carried {
-            None => {
-                if worn.is_none() {
-                    return;
-                }
-                SlotClick {
-                    kind: TAKE,
-                    slot: i,
-                    inv: 0,
-                    worn: c.worn,
-                    carried: None,
-                }
-            }
-            Some((id, count)) => {
-                if !accepts(i, id) {
-                    return;
-                }
-                let free: Vec<usize> = (9..45)
-                    .filter(|&s| matches!(menu.slot(&*host, s), Some(None)))
-                    .collect();
-                // A stack of several leaves the rest in the parked slot and the old worn stack needs another.
-                let need = if worn.is_some() && *count > 1 { 2 } else { 1 };
-                let Some(&s) = free.first().filter(|_| free.len() >= need) else {
-                    return;
-                };
-                let pickup = MenuClick::Pickup {
-                    slot: Some(s),
-                    button: MouseButton::Left,
-                };
-                if !menu.click(host, &[pickup]) {
-                    return;
-                }
-                SlotClick {
-                    kind: WEAR,
-                    slot: i,
-                    inv: if s >= 36 { s - 36 } else { s },
-                    worn: c.worn,
-                    carried: c.carried,
-                }
-            }
+        match &c.carried {
+            Some((id, count)) if !accepts(c.slot, id) || (worn.is_some() && *count > 1) => return,
+            None if worn.is_none() => return,
+            _ => {}
+        }
+        let click = SlotClick {
+            slot: c.slot,
+            worn: c.worn,
+            carried: c.carried,
         };
         if let Err(e) =
             host.send_payload_to_server(&PayloadId(SLOT.into()), PayloadBytes(click.encode()))
         {
             eprintln!("[trinkets] slot: {e:?}");
-        }
-    }
-
-    /// The server refused a wear: takes the stack parked in inventory slot `inv` back onto the cursor.
-    fn take_back(&self, host: &mut dyn ClientHost, inv: usize) {
-        let Some(menu) = host.local_player().and_then(|p| p.container_menu(&*host)) else {
-            return;
-        };
-        let s = menu_slot(inv);
-        if carried_seen(&*host).is_none() && matches!(menu.slot(&*host, s), Some(Some(_))) {
-            let pickup = MenuClick::Pickup {
-                slot: Some(s),
-                button: MouseButton::Left,
-            };
-            menu.click(host, &[pickup]);
         }
     }
 }
@@ -842,10 +625,6 @@ impl Hooks for Mod {
             .play_to_server(
                 PayloadId(SLOT.into()),
                 Arc::new(SlotHandler(self.shared.clone())),
-            )
-            .play_to_client(
-                PayloadId(UNDO.into()),
-                Some(Arc::new(UndoHandler(self.shared.clone()))),
             );
     }
 
@@ -927,16 +706,12 @@ impl Hooks for Mod {
             .is_some_and(|s| s.id == "inventory")
             && host.screen_title().is_none();
         let clicks = std::mem::take(&mut *lock(&self.shared.clicks));
-        let undo = std::mem::take(&mut *lock(&self.shared.undo));
         let Some(player) = host.local_player().filter(|_| shown) else {
             // The screen is gone: its pending clicks and the presses it took go with it.
             *lock(&self.shared.presses) = Presses::default();
             return;
         };
         *lock(&self.shared.view) = worn(host, player.uuid());
-        for inv in undo {
-            self.shared.take_back(host, inv);
-        }
         for i in clicks {
             self.shared.click_slot(host, i);
         }
@@ -1395,104 +1170,22 @@ mod tests {
     fn slot_clicks_survive_the_wire() {
         let some = |id: &str, n| Some((id.to_owned(), n));
         let c = SlotClick {
-            kind: WEAR,
             slot: 3,
-            inv: 35,
             worn: some("minecraft:stick", 1),
             carried: some("minecraft:totem_of_undying", 64),
         };
         assert_eq!(SlotClick::decode(&c.encode()), Some(c));
         let none = SlotClick {
-            kind: TAKE,
             slot: 0,
-            inv: 0,
             worn: None,
             carried: None,
         };
         assert_eq!(SlotClick::decode(&none.encode()), Some(none));
-        assert_eq!(SlotClick::decode(&[WEAR, 99, 0, 0, 0]), None);
-        assert_eq!(SlotClick::decode(&[WEAR, 0, 36, 0, 0]), None);
-        assert_eq!(SlotClick::decode(&[7, 0, 0, 0, 0]), None);
+        assert_eq!(SlotClick::decode(&[99, 0, 0]), None);
         // Cut short, or with trailing bytes.
-        assert_eq!(SlotClick::decode(&[TAKE, 0, 0]), None);
-        assert_eq!(SlotClick::decode(&[TAKE, 0, 0, 3, b'a']), None);
-        assert_eq!(SlotClick::decode(&[TAKE, 0, 0, 0, 0, 9]), None);
-    }
-
-    /// Slots, worn stacks and the give of a click, with a step that fails.
-    #[derive(Default)]
-    struct Fake {
-        slots: Vec<Option<u8>>,
-        worn: Vec<Option<u8>>,
-        given: Vec<u8>,
-        fail: &'static str,
-    }
-
-    impl Store<u8> for Fake {
-        fn set_slot(&mut self, slot: u32, stack: Option<u8>) -> bool {
-            // A failing slot write changes nothing, like the game's.
-            if self.fail == "slot" && stack.is_some() != self.slots[slot as usize].is_some() {
-                return false;
-            }
-            self.slots[slot as usize] = stack;
-            true
-        }
-        fn set_worn(&mut self, worn: &[Option<u8>]) -> bool {
-            if self.fail == "worn" && worn.iter().flatten().count() == 2 {
-                return false;
-            }
-            self.worn = worn.to_vec();
-            true
-        }
-        fn give(&mut self, stack: u8) -> bool {
-            if self.fail == "give" {
-                return false;
-            }
-            self.given.push(stack);
-            true
-        }
-    }
-
-    #[test]
-    fn a_failed_step_leaves_nothing_changed() {
-        // Wear item 7 from slot 0 (a stack of one) in place of worn item 5.
-        let old = vec![Some(5), None];
-        let new = vec![Some(7), None];
-        let slot = Some((0, None, Some(7)));
-        let start = |fail| Fake {
-            slots: vec![Some(7)],
-            worn: old.clone(),
-            fail,
-            ..Default::default()
-        };
-        let mut ok = start("");
-        assert!(commit(&mut ok, slot.clone(), &old, &new, Some(5)));
-        assert_eq!(
-            (ok.slots, ok.worn, ok.given),
-            (vec![None], new.clone(), vec![5])
-        );
-        // The give is refused: the worn stacks and the inventory slot are as they were.
-        let mut f = start("give");
-        assert!(!commit(&mut f, slot.clone(), &old, &new, Some(5)));
-        assert_eq!(
-            (f.slots, f.worn, f.given),
-            (vec![Some(7)], old.clone(), vec![])
-        );
-        // The attachment write is refused: the inventory slot is as it was and nothing was given.
-        let two = vec![Some(7), Some(5)];
-        let mut f = start("worn");
-        assert!(!commit(&mut f, slot.clone(), &old, &two, Some(5)));
-        assert_eq!(
-            (f.slots, f.worn, f.given),
-            (vec![Some(7)], old.clone(), vec![])
-        );
-        // The inventory write is refused: nothing else was written.
-        let mut f = start("slot");
-        assert!(!commit(&mut f, slot, &old, &new, Some(5)));
-        assert_eq!(
-            (f.slots, f.worn, f.given),
-            (vec![Some(7)], old.clone(), vec![])
-        );
+        assert_eq!(SlotClick::decode(&[0, 0]), None);
+        assert_eq!(SlotClick::decode(&[0, 3, b'a']), None);
+        assert_eq!(SlotClick::decode(&[0, 0, 0, 9]), None);
     }
 
     #[test]
@@ -1522,42 +1215,6 @@ mod tests {
         for (n, s) in SLOTS.iter().enumerate() {
             assert!(SLOTS[n + 1..].iter().all(|t| t.0 != s.0), "{}", s.0);
         }
-    }
-
-    #[test]
-    fn wearing_fills_an_empty_slot_first() {
-        let mut occupied = vec![false; SLOTS.len()];
-        occupied[1] = true;
-        assert_eq!(
-            plan_wear(&[1, 4], &occupied, 1, false, 7),
-            Plan::Wear { i: 4, inv: 7 }
-        );
-    }
-
-    #[test]
-    fn wearing_swaps_when_every_fit_is_taken() {
-        let occupied = vec![true; SLOTS.len()];
-        assert_eq!(
-            plan_wear(&[2, 3], &occupied, 1, false, 0),
-            Plan::Wear { i: 2, inv: 0 }
-        );
-        // A stack of several needs room for what comes back.
-        assert_eq!(
-            plan_wear(&[2], &occupied, 5, false, 0),
-            Plan::Refuse("No room in your inventory")
-        );
-        assert_eq!(
-            plan_wear(&[2], &occupied, 5, true, 0),
-            Plan::Wear { i: 2, inv: 0 }
-        );
-    }
-
-    #[test]
-    fn wearing_needs_a_slot_that_takes_it() {
-        assert_eq!(
-            plan_wear(&[], &vec![false; SLOTS.len()], 1, true, 0),
-            Plan::Refuse("That doesn't go in a trinket slot")
-        );
     }
 
     #[test]
