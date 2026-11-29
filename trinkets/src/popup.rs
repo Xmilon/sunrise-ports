@@ -91,6 +91,21 @@ pub fn inside(rect: [f32; 4], p: [f32; 2]) -> bool {
     p[0] >= rect[0] && p[0] < rect[0] + rect[2] && p[1] >= rect[1] && p[1] < rect[1] + rect[3]
 }
 
+/// The inventory panel `[x, y, w, h]` of a screen whose container panel is `rect`: its left and top come from the
+/// helmet slot's box when the game gives one (the helmet is at `GROUPS[0].at` in the panel, so the layout follows
+/// the screen however it is shifted, as by the recipe book), else from `rect`.
+pub fn panel(rect: [f32; 4], helmet: Option<[f32; 4]>) -> [f32; 4] {
+    match helmet {
+        Some(b) => [
+            b[0] - GROUPS[0].at[0],
+            b[1] - GROUPS[0].at[1],
+            rect[2],
+            rect[3],
+        ],
+        None => rect,
+    }
+}
+
 /// A group's slots and frame relative to the panel's top left, for one direction of the row.
 pub struct Shape {
     cells: Vec<(usize, [f32; 2])>,
@@ -230,4 +245,21 @@ pub fn over(
         .cells()
         .find(|(_, at)| inside([at[0] - 1.0, at[1] - 1.0, CELL, CELL], mouse))
         .map(|(i, _)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_panel_follows_the_helmet_slot() {
+        let rect = [125.0, 37.0, 176.0, 166.0];
+        // The recipe book shifts the screen: the helmet box (at 8, 8 in the panel) says where the panel is.
+        assert_eq!(
+            panel(rect, Some([210.0, 45.0, 16.0, 16.0])),
+            [202.0, 37.0, 176.0, 166.0]
+        );
+        // No box: the screen's own rect.
+        assert_eq!(panel(rect, None), rect);
+    }
 }

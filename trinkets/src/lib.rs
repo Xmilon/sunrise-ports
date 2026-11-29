@@ -11,9 +11,13 @@
 //!   hand and charm have a small anchor left of the panel; an empty slot shows its slot-type icon. The pinned API
 //!   cannot add slots to the player inventory menu (`set_screen_slot` only moves slots of an open mod menu), so
 //!   `screen_render_post` draws them and `screen_mouse_button_pressed_pre` takes the clicks, which go to the
-//!   server as `trinkets:slot` (a click with a stack on the cursor first parks that stack in a free inventory slot
-//!   with `MenuRef::click`). `popup` holds the layout, apart from the click path: backed slots (sunrise#4980) replace
-//!   the click path only. The release of a press the mod took is the mod's; any other release is the screen's.
+//!   server as `trinkets:slot`, with the worn and carried stacks the player saw. The server checks them and does the
+//!   transfer all or nothing; a refusal changes nothing. The pinned API has no way to set the carried stack on the
+//!   server, so a click with a stack on the cursor first parks it in a free inventory slot (`MenuRef::click`), and a
+//!   refused wear is answered with `trinkets:undo`, which takes the parked stack back onto the cursor; with no free
+//!   slot the click is refused before anything moves. `popup` holds the layout, apart from the click path: backed
+//!   slots (sunrise#4980) replace the click path only. The release of a press the mod took is the mod's; any other
+//!   release is the screen's.
 //! - A right click with a trinket wears it in the first empty slot that takes it (TrinketItem.use).
 //! - The tooltip names the slots an item fits.
 //! - A worn Totem of Undying saves the player: `living_death_protection` hands the engine the worn totem as the
@@ -40,8 +44,12 @@ use mod_api::{
 
 /// The id of the worn-stacks attachment other packages look up.
 pub const WORN_ID: &str = "trinkets:worn";
-/// A click on a trinket slot of the inventory screen: [kind, trinket slot, inventory slot].
+/// A click on a trinket slot of the inventory screen: kind, trinket slot, inventory slot, then the worn and the
+/// carried stack the player saw (id and count each).
 const SLOT: &str = "trinkets:slot";
+/// The server's answer to a refused wear: the inventory slot the carried stack was parked in, so the client takes
+/// it back onto the cursor.
+const UNDO: &str = "trinkets:undo";
 const TAKE: u8 = 0;
 const WEAR: u8 = 1;
 
@@ -376,49 +384,83 @@ struct Shared {
     open: Mutex<Option<usize>>,
     /// Client: trinket slots clicked on the inventory screen, handled on the next client tick.
     clicks: Mutex<Vec<Click>>,
+    /// Client: inventory slots the server gave a refused stack back in (`UNDO`), to take onto the cursor again.
+    undo: Mutex<Vec<usize>>,
     /// Client: which presses on the inventory screen the mod took, so only their releases are the mod's.
     presses: Mutex<Presses>,
 }
 
-/// A click on a trinket slot of the inventory screen, as it goes to the server. `expect` is the item the player
-/// saw: the worn one (take off) or the one parked in inventory slot `inv` (wear). The server drops the click when
-/// the stack there is another one by then.
+/// A stack as the player saw it: item id and count.
+type Seen = Option<(String, u32)>;
+
+/// A click on a trinket slot of the inventory screen, as it goes to the server. `worn` is the stack the player saw
+/// in the slot and `carried` the one parked in inventory slot `inv` (wear only). The server drops the click when
+/// either is another stack by then.
 #[derive(Debug, PartialEq)]
 struct SlotClick {
     kind: u8,
     slot: usize,
     inv: usize,
-    expect: String,
+    worn: Seen,
+    carried: Seen,
+}
+
+fn put_seen(body: &mut Vec<u8>, seen: &Seen) {
+    match seen {
+        Some((id, count)) if id.len() < 256 => {
+            body.push(id.len() as u8);
+            body.extend_from_slice(id.as_bytes());
+            body.extend_from_slice(&count.to_be_bytes());
+        }
+        _ => body.push(0),
+    }
+}
+
+/// One stack off the front of `body`.
+fn take_seen(body: &[u8]) -> Option<(Seen, &[u8])> {
+    let (&len, rest) = body.split_first()?;
+    if len == 0 {
+        return Some((None, rest));
+    }
+    let (id, rest) = rest.split_at_checked(len as usize)?;
+    let (count, rest) = rest.split_at_checked(4)?;
+    let count = u32::from_be_bytes(count.try_into().ok()?);
+    Some((Some((String::from_utf8(id.to_vec()).ok()?, count)), rest))
 }
 
 impl SlotClick {
     fn encode(&self) -> Vec<u8> {
         let mut body = vec![self.kind, self.slot as u8, self.inv as u8];
-        body.extend_from_slice(self.expect.as_bytes());
+        put_seen(&mut body, &self.worn);
+        put_seen(&mut body, &self.carried);
         body
     }
 
     fn decode(body: &[u8]) -> Option<SlotClick> {
-        let [kind @ (TAKE | WEAR), slot, inv, expect @ ..] = body else {
+        let [kind @ (TAKE | WEAR), slot, inv, rest @ ..] = body else {
             return None;
         };
         if (*slot as usize) >= SLOTS.len() || *inv >= 36 {
             return None;
         }
-        Some(SlotClick {
+        let (worn, rest) = take_seen(rest)?;
+        let (carried, rest) = take_seen(rest)?;
+        rest.is_empty().then_some(SlotClick {
             kind: *kind,
             slot: *slot as usize,
             inv: *inv as usize,
-            expect: String::from_utf8(expect.to_vec()).ok()?,
+            worn,
+            carried,
         })
     }
 }
 
-/// A press on a trinket slot, noted when it happens: what was on the cursor then (its item). The click is done on
-/// the next tick and only if the screen is still the inventory and the cursor is the same.
+/// A press on a trinket slot, noted when it happens: the cursor stack and the worn stack then. The click is done on
+/// the next tick and only if the screen is still the inventory and both are the same.
 struct Click {
     slot: usize,
-    carried: Option<String>,
+    carried: Seen,
+    worn: Seen,
 }
 
 /// The mouse buttons (GLFW index, as a bit) whose press the mod took. Its release is the mod's too, wherever the
@@ -497,60 +539,72 @@ fn live(host: &dyn ServerHost, uuid: u128, window: i32) -> Option<MenuRef> {
     (menu.container_id(host) == Some(window)).then_some(menu)
 }
 
+/// A stack as a click names it.
+fn seen(host: &dyn Host, stack: &Option<ItemStack>) -> Seen {
+    stack.as_ref().map(|s| (item_id(host, s), s.count()))
+}
+
 impl Shared {
-    /// A click on the inventory screen's trinket slot, on the server tick: takes the stack off, or wears the stack in
-    /// inventory slot `inv` there. All of it or nothing. The click is for the player's own inventory window and for
-    /// the stack the player saw (`expect`); with another window open or another stack there it does nothing.
+    /// A click on the inventory screen's trinket slot, on the server tick. All of it or nothing: a refusal leaves the
+    /// inventory and the worn stacks as they were, and a refused wear tells the client to take the parked stack back.
     fn slot(&self, host: &mut dyn ServerHost, uuid: u128, c: SlotClick) {
-        if live(&*host, uuid, 0).is_none() {
+        let Err(message) = self.apply(host, uuid, &c) else {
             return;
-        }
+        };
         let Some(player) = host.player(uuid) else {
             return;
         };
+        if c.kind == WEAR {
+            let _ = player.send_payload(
+                host,
+                &PayloadId(UNDO.into()),
+                PayloadBytes(vec![c.inv as u8]),
+            );
+        }
+        if !message.is_empty() {
+            let _ = player.action_bar(host, Text::literal(message));
+        }
+    }
+
+    /// Takes the stack off, or wears the stack in inventory slot `c.inv` there. The click is for the player's own
+    /// inventory window and for the stacks the player saw (`c.worn`, `c.carried`); with another window open or
+    /// other stacks there it is refused without a word (`Err("")`).
+    fn apply(
+        &self,
+        host: &mut dyn ServerHost,
+        uuid: u128,
+        c: &SlotClick,
+    ) -> Result<(), &'static str> {
+        live(&*host, uuid, 0).ok_or("")?;
+        let player = host.player(uuid).ok_or("")?;
         let before = worn(host, uuid);
         let mut worn = before.clone();
+        if seen(&*host, &worn[c.slot]) != c.worn {
+            return Err("");
+        }
         let (inv, complete) = inventory(&*host, player);
         // Room for one more stack: a free slot, or (with an incomplete read) the game decides and throws what
         // doesn't fit.
         let room = !complete || inv.iter().any(Option::is_none);
         let mut change: Option<(u32, Option<ItemStack>, Option<ItemStack>)> = None;
-        let mut give: Option<ItemStack> = None;
-        let mut message: Option<&str> = None;
+        let give: Option<ItemStack>;
+        if worn[c.slot].as_ref().is_some_and(is_unknown) {
+            return Err("This item's mod isn't installed: it stays in its slot");
+        }
         if c.kind == TAKE {
             // TrinketSlot: take a worn stack off, into the inventory.
-            if worn[c.slot].as_ref().is_some_and(is_unknown) {
-                let _ = player.action_bar(
-                    host,
-                    Text::literal("This item's mod isn't installed: it stays in its slot"),
-                );
-                return;
+            if !room {
+                return Err("No room in your inventory");
             }
-            let Some(stack) = worn[c.slot].take() else {
-                return;
-            };
-            if c.expect != item_id(&*host, &stack) {
-                return;
-            }
-            if room {
-                give = Some(stack);
-            } else {
-                worn[c.slot] = Some(stack);
-                message = Some("No room in your inventory");
-            }
+            give = Some(worn[c.slot].take().ok_or("")?);
         } else {
             // Wear the stack from inventory slot `inv` in that slot, swapping with what is there.
-            let Some(stack) = inv[c.inv].clone() else {
-                return;
-            };
-            let id = item_id(&*host, &stack);
-            if c.expect != id {
-                return;
+            let stack = inv[c.inv].clone().ok_or("")?;
+            if seen(&*host, &Some(stack.clone())) != c.carried {
+                return Err("");
             }
-            let fits: Vec<usize> = [c.slot]
-                .into_iter()
-                .filter(|&i| accepts(i, &id) && !worn[i].as_ref().is_some_and(is_unknown))
-                .collect();
+            let id = item_id(&*host, &stack);
+            let fits: Vec<usize> = [c.slot].into_iter().filter(|&i| accepts(i, &id)).collect();
             let occupied: Vec<bool> = worn.iter().map(Option::is_some).collect();
             match plan_wear(&fits, &occupied, stack.count(), room, c.inv) {
                 Plan::Wear { i, .. } => {
@@ -561,23 +615,19 @@ impl Shared {
                     ));
                     give = worn[i].replace(with_count(&stack, 1).unwrap_or(stack));
                 }
-                Plan::Refuse(m) => message = Some(m),
+                Plan::Refuse(m) => return Err(m),
             }
         }
-        if message.is_none() {
-            let mut store = Real {
-                host: &mut *host,
-                player,
-                uuid,
-            };
-            if !commit(&mut store, change, &before, &worn, give) {
-                message = Some("That didn't work: nothing moved");
-            }
+        let mut store = Real {
+            host: &mut *host,
+            player,
+            uuid,
+        };
+        if !commit(&mut store, change, &before, &worn, give) {
+            return Err("That didn't work: nothing moved");
         }
         self.refresh_totem(host, uuid);
-        if let Some(m) = message {
-            let _ = player.action_bar(host, Text::literal(m));
-        }
+        Ok(())
     }
 }
 
@@ -591,6 +641,21 @@ impl IPayloadHandler for SlotHandler {
     ) -> Result<(), PayloadHandleError> {
         if let (Ok(p), Some(click)) = (context.player(), SlotClick::decode(&payload.0)) {
             lock(&self.0.slots).push((p.uuid(), click));
+        }
+        Ok(())
+    }
+}
+
+struct UndoHandler(Arc<Shared>);
+
+impl IPayloadHandler for UndoHandler {
+    fn handle(
+        &self,
+        payload: PayloadBytes,
+        _context: &mut dyn IPayloadContext,
+    ) -> Result<(), PayloadHandleError> {
+        if let [inv] = payload.0[..] {
+            lock(&self.0.undo).push(inv as usize);
         }
         Ok(())
     }
@@ -617,19 +682,34 @@ fn gui_size(host: &dyn ClientHost) -> [f32; 2] {
     }
 }
 
-/// The item on the local player's cursor.
-fn carried_id(host: &dyn ClientHost) -> Option<String> {
-    let menu = host.local_player()?.container_menu(host)?;
-    let stack = menu.carried(host).flatten().filter(|c| c.count() > 0)?;
-    Some(item_id(host, &stack))
+/// The player's inventory panel on `screen`: where its left and top really are (`popup::panel`).
+fn panel(host: &dyn ClientHost, screen: &ScreenView<'_>) -> [f32; 4] {
+    let boxes = host
+        .local_player()
+        .and_then(|p| p.container_menu(host))
+        .and_then(|m| m.slot_boxes(host));
+    let helmet = boxes.and_then(|b| b.get(GROUPS[0].vanilla?.0).copied().flatten());
+    popup::panel(screen.rect, helmet)
+}
+
+/// The stack on the local player's cursor.
+fn carried_seen(host: &dyn ClientHost) -> Seen {
+    let menu = host.local_player().and_then(|p| p.container_menu(host));
+    let stack = menu.and_then(|m| m.carried(host).flatten().filter(|c| c.count() > 0));
+    seen(host, &stack)
+}
+
+/// The menu slot of main inventory slot `inv` (menu slots 9..36 are the main inventory, then the hotbar).
+fn menu_slot(inv: usize) -> usize {
+    if inv < 9 { 36 + inv } else { inv }
 }
 
 impl Shared {
     /// A press on trinket slot `c.slot` of the inventory screen, on the client tick: with nothing on the cursor, the
     /// worn stack comes off; with a stack that fits, it is parked in a free inventory slot (a click on the
-    /// menu) and the server wears it from there. A press whose cursor changed meanwhile does nothing. A full
-    /// inventory has no slot to park in, so the click is refused: only the server could swap with the cursor,
-    /// and it cannot reach it (waits for sunrise-org/sunrise#4980).
+    /// menu) and the server wears it from there, or refuses and gives it back (`UNDO`). A press whose cursor or
+    /// worn stack changed meanwhile does nothing. The server cannot reach the cursor (no public setter), so a swap
+    /// needs a free inventory slot to park in: with none the click is refused here, before anything moves.
     fn click_slot(&self, host: &mut dyn ClientHost, c: Click) {
         let i = c.slot;
         let Some(player) = host.local_player() else {
@@ -638,30 +718,36 @@ impl Shared {
         let Some(menu) = player.container_menu(&*host) else {
             return;
         };
-        let carried = menu.carried(&*host).flatten().filter(|c| c.count() > 0);
-        if carried.as_ref().map(|s| item_id(&*host, s)) != c.carried {
+        if carried_seen(&*host) != c.carried {
             return;
         }
-        let click = match carried {
+        let worn = lock(&self.view).get(i).cloned().flatten();
+        if seen(&*host, &worn) != c.worn || worn.as_ref().is_some_and(is_unknown) {
+            return;
+        }
+        let click = match &c.carried {
             None => {
-                let view = lock(&self.view);
-                let Some(Some(worn)) = view.get(i) else {
+                if worn.is_none() {
                     return;
-                };
+                }
                 SlotClick {
                     kind: TAKE,
                     slot: i,
                     inv: 0,
-                    expect: item_id(&*host, worn),
+                    worn: c.worn,
+                    carried: None,
                 }
             }
-            Some(stack) => {
-                let id = item_id(&*host, &stack);
-                if !accepts(i, &id) {
+            Some((id, count)) => {
+                if !accepts(i, id) {
                     return;
                 }
-                // Menu slots 9..45 are the main inventory, then the hotbar.
-                let Some(s) = (9..45).find(|&s| matches!(menu.slot(&*host, s), Some(None))) else {
+                let free: Vec<usize> = (9..45)
+                    .filter(|&s| matches!(menu.slot(&*host, s), Some(None)))
+                    .collect();
+                // A stack of several leaves the rest in the parked slot and the old worn stack needs another.
+                let need = if worn.is_some() && *count > 1 { 2 } else { 1 };
+                let Some(&s) = free.first().filter(|_| free.len() >= need) else {
                     return;
                 };
                 let pickup = MenuClick::Pickup {
@@ -675,7 +761,8 @@ impl Shared {
                     kind: WEAR,
                     slot: i,
                     inv: if s >= 36 { s - 36 } else { s },
-                    expect: id,
+                    worn: c.worn,
+                    carried: c.carried,
                 }
             }
         };
@@ -683,6 +770,21 @@ impl Shared {
             host.send_payload_to_server(&PayloadId(SLOT.into()), PayloadBytes(click.encode()))
         {
             eprintln!("[trinkets] slot: {e:?}");
+        }
+    }
+
+    /// The server refused a wear: takes the stack parked in inventory slot `inv` back onto the cursor.
+    fn take_back(&self, host: &mut dyn ClientHost, inv: usize) {
+        let Some(menu) = host.local_player().and_then(|p| p.container_menu(&*host)) else {
+            return;
+        };
+        let s = menu_slot(inv);
+        if carried_seen(&*host).is_none() && matches!(menu.slot(&*host, s), Some(Some(_))) {
+            let pickup = MenuClick::Pickup {
+                slot: Some(s),
+                button: MouseButton::Left,
+            };
+            menu.click(host, &[pickup]);
         }
     }
 }
@@ -740,6 +842,10 @@ impl Hooks for Mod {
             .play_to_server(
                 PayloadId(SLOT.into()),
                 Arc::new(SlotHandler(self.shared.clone())),
+            )
+            .play_to_client(
+                PayloadId(UNDO.into()),
+                Some(Arc::new(UndoHandler(self.shared.clone()))),
             );
     }
 
@@ -821,12 +927,16 @@ impl Hooks for Mod {
             .is_some_and(|s| s.id == "inventory")
             && host.screen_title().is_none();
         let clicks = std::mem::take(&mut *lock(&self.shared.clicks));
+        let undo = std::mem::take(&mut *lock(&self.shared.undo));
         let Some(player) = host.local_player().filter(|_| shown) else {
             // The screen is gone: its pending clicks and the presses it took go with it.
             *lock(&self.shared.presses) = Presses::default();
             return;
         };
         *lock(&self.shared.view) = worn(host, player.uuid());
+        for inv in undo {
+            self.shared.take_back(host, inv);
+        }
         for i in clicks {
             self.shared.click_slot(host, i);
         }
@@ -838,7 +948,11 @@ impl Hooks for Mod {
         if !player_inventory(event.screen) {
             return;
         }
-        let (panel, mouse, gui) = (event.screen.rect, event.screen.mouse, gui_size(host));
+        let (panel, mouse, gui) = (
+            panel(host, event.screen),
+            event.screen.mouse,
+            gui_size(host),
+        );
         let worn = lock(&self.shared.view).clone();
         let open = {
             let mut open = lock(&self.shared.open);
@@ -956,9 +1070,11 @@ impl Hooks for Mod {
             return Flow::Continue;
         };
         if matches!(event.button, 0 | 1) {
+            let worn = lock(&self.shared.view).get(slot).cloned().flatten();
             lock(&self.shared.clicks).push(Click {
                 slot,
-                carried: carried_id(host),
+                carried: carried_seen(host),
+                worn: seen(host, &worn),
             });
         }
         Flow::Cancel
@@ -1097,8 +1213,9 @@ impl Mod {
             return None;
         }
         let gui = gui_size(host);
-        let open = open_group(screen.rect, gui, screen.mouse, *lock(&self.shared.open));
-        over(screen.rect, gui, screen.mouse, open)
+        let panel = panel(host, screen);
+        let open = open_group(panel, gui, screen.mouse, *lock(&self.shared.open));
+        over(panel, gui, screen.mouse, open)
     }
 }
 
@@ -1276,17 +1393,30 @@ mod tests {
 
     #[test]
     fn slot_clicks_survive_the_wire() {
+        let some = |id: &str, n| Some((id.to_owned(), n));
         let c = SlotClick {
             kind: WEAR,
             slot: 3,
             inv: 35,
-            expect: "minecraft:totem_of_undying".into(),
+            worn: some("minecraft:stick", 1),
+            carried: some("minecraft:totem_of_undying", 64),
         };
         assert_eq!(SlotClick::decode(&c.encode()), Some(c));
-        assert_eq!(SlotClick::decode(&[WEAR, 99, 0]), None);
-        assert_eq!(SlotClick::decode(&[WEAR, 0, 36]), None);
-        assert_eq!(SlotClick::decode(&[7, 0, 0]), None);
-        assert_eq!(SlotClick::decode(&[TAKE, 0]), None);
+        let none = SlotClick {
+            kind: TAKE,
+            slot: 0,
+            inv: 0,
+            worn: None,
+            carried: None,
+        };
+        assert_eq!(SlotClick::decode(&none.encode()), Some(none));
+        assert_eq!(SlotClick::decode(&[WEAR, 99, 0, 0, 0]), None);
+        assert_eq!(SlotClick::decode(&[WEAR, 0, 36, 0, 0]), None);
+        assert_eq!(SlotClick::decode(&[7, 0, 0, 0, 0]), None);
+        // Cut short, or with trailing bytes.
+        assert_eq!(SlotClick::decode(&[TAKE, 0, 0]), None);
+        assert_eq!(SlotClick::decode(&[TAKE, 0, 0, 3, b'a']), None);
+        assert_eq!(SlotClick::decode(&[TAKE, 0, 0, 0, 0, 9]), None);
     }
 
     /// Slots, worn stacks and the give of a click, with a step that fails.
