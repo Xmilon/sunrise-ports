@@ -30,14 +30,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use mod_api::{
-    AttachmentCodec, AttachmentDescriptor, AttachmentKey, ClientHost, ClientTickPostEvent,
-    Compound, Flow, Hand, HitHost, Holder, Hooks, Host, HostSide, HostTransaction, IPayloadContext,
-    IPayloadHandler, Identifier, InteractionResult, ItemResource, ItemStack, ItemTooltipEvent,
-    LivingDeathEvent, LivingDeathProtectionEvent, MenuRef, PayloadBytes, PayloadHandleError,
-    PayloadId, PlayerLoggedInEvent, PlayerRespawnedEvent, Registrar, RegistrationContext,
-    RightClickItemEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
-    ScreenRenderPostEvent, ScreenView, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text,
-    TooltipElement,
+    AttachmentCodec, AttachmentDescriptor, AttachmentKey, AttachmentSyncCodec, ClientHost,
+    ClientTickPostEvent, Compound, Flow, Hand, HitHost, Holder, Hooks, Host, HostSide,
+    HostTransaction, IPayloadContext, IPayloadHandler, Identifier, InteractionResult, ItemResource,
+    ItemStack, ItemTooltipEvent, LivingDeathEvent, LivingDeathProtectionEvent, MenuRef,
+    PayloadBytes, PayloadHandleError, PayloadId, PlayerLoggedInEvent, PlayerRespawnedEvent,
+    Registrar, RegistrationContext, RightClickItemEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent, ScreenView, ServerHost,
+    ServerTickEvent, ServerTickPhase, Tag, Text, TooltipElement,
 };
 
 /// The id of the worn-stacks attachment other packages look up.
@@ -608,12 +608,16 @@ fn tooltip_line(names: &[&str]) -> Option<String> {
 impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         let codec = AttachmentCodec {
-            encode: |c: &Compound| Ok(c.clone()),
-            decode: |c: &Compound| Ok(c.clone()),
+            encode: |c: &Compound, _| Ok(Some(c.clone())),
+            decode: |c: &Compound, _| Ok(c.clone()),
+        };
+        let sync = AttachmentSyncCodec {
+            encode: |c: &Compound, _, _| Ok(Some(c.clone())),
+            decode: |c: &Compound, _| Ok(c.clone()),
         };
         let descriptor = AttachmentDescriptor::new(WORN_ID, Compound::new)
             .serialize(codec)
-            .sync(codec)
+            .sync(sync)
             .copy_on_death();
         match r.register_attachment_type(descriptor) {
             Ok(key) => *WORN.write().unwrap_or_else(|e| e.into_inner()) = Some(key),
@@ -836,7 +840,7 @@ impl Hooks for Mod {
     /// click outside the panel and drop the cursor stack.
     fn screen_mouse_button_pressed_pre(
         &self,
-        host: &dyn ClientHost,
+        host: &mut dyn ClientHost,
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
         let over = self.slot_under(host, event.screen);
@@ -859,7 +863,7 @@ impl Hooks for Mod {
     /// pointer is.
     fn screen_mouse_button_released_pre(
         &self,
-        _host: &dyn ClientHost,
+        _host: &mut dyn ClientHost,
         event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
         if lock(&self.shared.presses).release(event.button) {
